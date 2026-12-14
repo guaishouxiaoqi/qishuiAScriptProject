@@ -693,23 +693,49 @@ def wait_ad_countdown(timeout=30) -> bool:
     return False
 
 
+def confirm_next_ad_state(timeout=12) -> bool:
+    """确认领奖弹窗已消失，且下一条广告的倒计时或直播间界面已出现。"""
+    from ascript.ios.system import screen_size as _ss  # type: ignore
+    w, h = _ss() or (1080, 1920)
+    rect_reward_btn = [int(w * 0.13), int(h * 0.25), int(w * 0.87), int(h * 0.70)]
+    rect_countdown = [int(w * 0.58), int(h * 0.045), int(w * 0.97), int(h * 0.09)]
+    rect_live_room = [int(w * 0.092), int(h * 0.609), int(w * 0.911), int(h * 0.786)]
+    rect_more_live = [int(w * 0.694), int(h * 0.099), int(w * 0.971), int(h * 0.145)]
+
+    deadline = time.time() + timeout
+    stable_checks = 0
+    while time.time() < deadline:
+        # 弹窗仍在时不能把底层残留文字误判为领取完成。
+        reward_prompt = paddle_find_first(r"领取奖励", rect_reward_btn)
+        if reward_prompt:
+            stable_checks = 0
+        else:
+            next_ad_marker = (
+                paddle_find_first(r"秒后可领奖励", rect_countdown)
+                or paddle_find_first(r"更多直播", rect_more_live)
+                or paddle_find_first(r"直播间", rect_live_room)
+            )
+            if next_ad_marker:
+                stable_checks += 1
+                if stable_checks >= 2:
+                    log("  [状态确认] 领奖弹窗已消失，下一条广告界面连续识别到有效标志")
+                    return True
+            else:
+                stable_checks = 0
+        time.sleep(0.5)
+
+    log(f"  [状态未确认] {timeout}s 内未确认下一条广告界面")
+    return False
+
+
 # ============== 阶段五：领取奖励 ==============
 
 def claim_reward() -> int:
     """
-    领取奖励流程（确定性两步走，用户已捋清，无多余分支）：
-
-    确定业务链：
-      倒计时结束 → 右上角出现"领取成功" → 点击它
-        → **肯定会**弹出中间对话框包含"领取奖励"按钮
-          → 点击"领取奖励" → **肯定会**进入新一轮广告（下一轮 wait_ad_countdown）
-
-    所以完全不需要其他判断（继续观看、第三方下载页、立即领取…都不处理）。
-    失败唯一情况：超时没找到"领取成功"或"领取奖励"。
-
-    返回值：1=两步都成功，已进入下一轮广告；0=超时失败
+    点击"领取成功"和"领取奖励"后，还需确认领奖弹窗消失且下一条广告界面出现。
+    返回值：1=后续广告状态已确认；0=点击失败、等待超时或状态未确认。
     """
-    log("阶段五：领取奖励（确定两步：点领取成功 → 点领取奖励 → 进入下一轮广告）")
+    log("阶段五：领取奖励（两步点击后确认下一条广告状态）")
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
     # 右上角"领取成功"专属区（倒计时结束标志）
@@ -734,7 +760,9 @@ def claim_reward() -> int:
     cx1 = hit_claim["center_x"]
     cy1 = hit_claim["center_y"]
     log(f"  [命中] '领取成功' @ ({cx1:.1f},{cy1:.1f}) 置信度={hit_claim.get('confidence',0):.2f} → 点击")
-    safe_click(cx1, cy1, "'领取成功'(右上角)")
+    if not safe_click(cx1, cy1, "'领取成功'(右上角)"):
+        log("  [失败] 点击'领取成功'动作未执行")
+        return 0
 
     # ========== 第二步：点完"领取成功"，肯定会弹"领取奖励"对话框，等它出现并点击 ==========
     log("  [步骤 2/2] 等待中间弹窗出现'领取奖励'按钮...")
@@ -753,11 +781,17 @@ def claim_reward() -> int:
         return 0
     cx2 = hit_reward["center_x"]
     cy2 = hit_reward["center_y"]
-    log(f"  [命中] '领取奖励' @ ({cx2:.1f},{cy2:.1f}) 置信度={hit_reward.get('confidence',0):.2f} → 点击（进入下一轮广告）")
-    safe_click(cx2, cy2, "'领取奖励'(弹窗)")
-    time.sleep(1.5)  # 给 App 跳转新广告一点时间，下一轮 wait_ad_countdown 接着等
+    log(f"  [命中] '领取奖励' @ ({cx2:.1f},{cy2:.1f}) 置信度={hit_reward.get('confidence',0):.2f} → 点击")
+    if not safe_click(cx2, cy2, "'领取奖励'(弹窗)"):
+        log("  [失败] 点击'领取奖励'动作未执行")
+        return 0
 
-    log("  [成功] 两步领取完成，自动进入下一轮广告倒计时")
+    log("  等待确认领奖弹窗消失及下一条广告界面出现...")
+    if not confirm_next_ad_state(timeout=12):
+        log("  [未确认] 本轮不计入成功次数")
+        return 0
+
+    log("  [成功] 下一条广告状态已确认")
     return 1
 
 
@@ -765,15 +799,14 @@ def claim_reward() -> int:
 
 def run_ad_loop() -> int:
     """
-    核心无限循环：用户手动进入广告后，脚本负责
-      等广告倒计时结束 → 点"领取成功" → 点"领取奖励" → 自动进入下一轮广告 → 循环
-    每次成功领取计 1 次，累计到 success_count。
-    返回累计成功次数（失败时也返回已拿到的次数）。
+    用户手动进入首条广告后，脚本等待广告结束并处理后续轮次。
+    只有领奖弹窗消失且下一条广告界面得到确认时，才增加 success_count。
+    连续 10 轮未检测到广告或未确认状态时退出，并返回已确认次数。
     """
     log("\n" + "#" * 60)
-    log("🎯 进入核心广告领取循环（无限循环，按 Ctrl+C 或停止项目即可退出）")
+    log("🎯 进入广告领奖循环（首条广告由用户手动进入）")
     log("#" * 60)
-    log("   ⚠️  请在 App 上手动进入一个广告（点右上角'免'字或'立即解锁'弹窗），脚本会自动接管后续所有轮次")
+    log("   ⚠️  请手动进入首条广告；脚本不会自动点击广告入口，后续轮次由脚本接管")
     success_count = 0
     round_idx = 0
     MAX_IDLE_ROUNDS = 10  # 连续 10 轮没领到，自动退出（可能当天额度用完）
@@ -799,12 +832,12 @@ def run_ad_loop() -> int:
         if claim_res == 1:
             success_count += 1
             idle_count = 0
-            log(f"  ✅ 第 {round_idx} 轮领取成功！累计成功次数 = {success_count}")
+            log(f"  ✅ 第 {round_idx} 轮状态确认成功！累计确认次数 = {success_count}")
         else:
             idle_count += 1
-            log(f"  ⚠️  第 {round_idx} 轮领取失败（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮领取失败）")
+            log(f"  ⚠️  第 {round_idx} 轮领奖状态未确认（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮未确认）")
             if idle_count >= MAX_IDLE_ROUNDS:
-                log(f"  ⚠️  连续 {MAX_IDLE_ROUNDS} 轮领取失败，自动退出循环")
+                log(f"  ⚠️  连续 {MAX_IDLE_ROUNDS} 轮未确认领奖状态，自动退出循环")
                 break
 
         # 每轮结束后短暂休息，避免过快
